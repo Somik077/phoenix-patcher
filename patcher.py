@@ -38,6 +38,10 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+class OutsideFunction(ValueError):
+    """A code reference lies outside every function listed in the exception directory."""
+
+
 class PEImage:
     """Read only the PE fields needed for address and function resolution."""
 
@@ -97,7 +101,8 @@ class PEImage:
                 high = middle
         require(low > 0, "No function boundary for experiment reference.")
         begin, end, unwind = struct.unpack_from("<III", self.data, self.exception_offset + (low - 1) * 12)
-        require(begin <= rva and rva + 7 <= end, "Reference outside function.")
+        if not (begin <= rva and rva + 7 <= end):
+            raise OutsideFunction("Reference outside function.")
         visited: set[int] = set()
         while True:
             require(unwind not in visited and len(visited) < 64, "Invalid unwind chain.")
@@ -137,6 +142,45 @@ def experiment_slots(image: PEImage, check_cancelled: CheckCancelled) -> set[int
     return slots
 
 
+def outlined_start(image: PEImage, rva: int) -> int:
+    """Find the entry of an unlisted leaf function from the padding before it."""
+    offset = image.map_rva(rva, 1)
+    cursor = offset - 1
+    while cursor >= 0 and image.data[cursor] != 0xCC:
+        cursor -= 1
+    require(cursor >= 0 and cursor + 1 < offset, "Cannot determine the outlined function boundary.")
+    start = cursor + 1
+    while start < offset and image.data[start] == 0xCC:
+        start += 1
+    require(start < offset, "Cannot determine the outlined function boundary.")
+    return rva - (offset - start)
+
+
+def address_takers(
+    image: PEImage, text: Section, target: int, check_cancelled: CheckCancelled
+) -> set[int]:
+    """Return the listed function entries that load the address of target."""
+    starts: set[int] = set()
+    end = text.raw + text.length
+    for start in range(text.raw, end, CHUNK_SIZE):
+        check_cancelled()
+        stop = min(start + CHUNK_SIZE, end)
+        for match in RIP_REFERENCE.finditer(image.data, start, min(stop + 6, end)):
+            position = match.start()
+            if position >= stop:
+                break
+            rva = text.rva + position - text.raw
+            displacement = struct.unpack_from("<i", image.data, position + 3)[0]
+            if image.base + rva + 7 + displacement != target:
+                continue
+            try:
+                begin, _ = image.function_bounds(rva)
+            except OutsideFunction as error:
+                raise ValueError("Outlined reference owner is not listed in the exception directory.") from error
+            starts.add(begin)
+    return starts
+
+
 def locate_patch(data: mmap.mmap, progress: Progress, check_cancelled: CheckCancelled) -> int:
     image = PEImage(data)
     slots = experiment_slots(image, check_cancelled)
@@ -157,7 +201,16 @@ def locate_patch(data: mmap.mmap, progress: Progress, check_cancelled: CheckCanc
             displacement = struct.unpack_from("<i", data, position + 3)[0]
             if image.base + rva + 7 + displacement not in slots:
                 continue
-            begin, finish = image.function_bounds(rva)
+            try:
+                begin, finish = image.function_bounds(rva)
+            except OutsideFunction:
+                # Optimizers may outline the experiment reference into a leaf
+                # helper without unwind data. The listed function that loads
+                # the helper's address is then the real owner.
+                owners = address_takers(image, text, image.base + outlined_start(image, rva), check_cancelled)
+                require(len(owners) == 1, f"Expected one owner for the outlined experiment reference; found {len(owners)}.")
+                begin = next(iter(owners))
+                finish = image.function_bounds(begin)[1]
             require(text.rva <= begin and begin + len(PATCH) <= finish <= text.rva + text.length, "Unsafe function boundary.")
             candidates.add(text.raw + begin - text.rva)
         progress((stop - text.raw) / text.length)
